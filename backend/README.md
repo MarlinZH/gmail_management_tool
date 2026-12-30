@@ -7,7 +7,7 @@ Node.js/Express backend for Gmail Management Tool with OAuth 2.0 and Gmail API i
 - ✅ OAuth 2.0 authentication with Google
 - ✅ Fetch Gmail messages with metadata
 - ✅ Group emails by sender
-- ✅ Bulk delete emails by sender
+- ✅ Bulk archive emails by sender
 - ✅ Auto-categorization of emails
 - ✅ Session management
 - ✅ CORS enabled for frontend integration
@@ -83,11 +83,28 @@ Server will run on `http://localhost:3001`
 - `GET /api/gmail/messages` - Fetch messages
   - Query params: `maxResults` (default: 100), `q` (search query)
   
-- `GET /api/gmail/senders` - Get grouped senders
-  - Query params: `maxResults` (default: 500)
-  
-- `POST /api/gmail/delete` - Delete emails by sender
-  - Body: `{ "senders": ["email1@example.com", "email2@example.com"] }`
+- `GET /api/gmail/senders` - Inbox messages counted by sender
+  - Query params: `maxResults` (default: 2000)
+
+- `POST /api/gmail/archive` - Archive inbox messages by sender (nothing is deleted)
+  - Body: `{ "senders": ["email1@example.com"], "confirm": true }`
+  - Without `"confirm": true` it only reports how many would be archived
+
+### Using it without the frontend
+
+1. Open `http://localhost:3001/auth/google` and sign in. The final redirect to the frontend will fail to load; that is expected.
+2. Open `http://localhost:3001/api/gmail/senders` to see the ranked list.
+3. On that same page, open the browser console and preview:
+
+```js
+fetch('/api/gmail/archive', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ senders: ['news@example.com'] })
+}).then(r => r.json()).then(console.log)
+```
+
+4. Add `confirm: true` next to `senders` to archive.
 
 ### Health Check
 
@@ -115,7 +132,7 @@ The backend automatically categorizes emails into:
 ## Scopes Used
 
 - `gmail.readonly` - Read email metadata
-- `gmail.modify` - Delete emails
+- `gmail.modify` - Archive emails
 - `userinfo.email` - Get user email address
 
 ## Troubleshooting

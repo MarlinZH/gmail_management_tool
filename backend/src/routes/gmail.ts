@@ -1,5 +1,5 @@
 import express, { Request, Response } from 'express';
-import { google } from 'googleapis';
+import { google, gmail_v1 } from 'googleapis';
 import { oauth2Client } from './auth';
 
 const router = express.Router();
@@ -77,74 +77,88 @@ router.get('/messages', requireAuth, async (req: Request, res: Response) => {
 });
 
 /**
+ * List message ids matching a query, following pagination up to `limit`.
+ */
+async function listIds(gmail: gmail_v1.Gmail, q: string, limit: number): Promise<string[]> {
+  const ids: string[] = [];
+  let pageToken: string | undefined;
+
+  do {
+    const res = await gmail.users.messages.list({
+      userId: 'me',
+      q,
+      maxResults: Math.min(500, limit - ids.length),
+      pageToken
+    });
+    ids.push(...(res.data.messages || []).map(m => m.id!));
+    pageToken = res.data.nextPageToken || undefined;
+  } while (pageToken && ids.length < limit);
+
+  return ids;
+}
+
+/**
  * GET /api/gmail/senders
- * Get grouped list of senders with email counts
+ * Count inbox messages by sender, largest first.
+ * Query: maxResults (default 2000)
  */
 router.get('/senders', requireAuth, async (req: Request, res: Response) => {
   try {
     const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
-    const maxResults = parseInt(req.query.maxResults as string) || 500;
-
-    const listResponse = await gmail.users.messages.list({
-      userId: 'me',
-      maxResults: maxResults
-    });
-
-    const messages = listResponse.data.messages || [];
-
-    if (messages.length === 0) {
-      return res.json({ senders: [], count: 0 });
-    }
+    const limit = Math.max(1, parseInt(req.query.maxResults as string) || 2000);
+    const ids = await listIds(gmail, 'in:inbox', limit);
 
     const senderMap = new Map<string, any>();
+    let failed = 0;
 
-    const promises = messages.map(async (message) => {
-      try {
-        const msg = await gmail.users.messages.get({
-          userId: 'me',
-          id: message.id!,
-          format: 'metadata',
-          metadataHeaders: ['From', 'Subject', 'Date']
-        });
+    // Small batches keep the requests under Gmail's per-user rate limit
+    for (let i = 0; i < ids.length; i += 20) {
+      await Promise.all(ids.slice(i, i + 20).map(async (id) => {
+        try {
+          const msg = await gmail.users.messages.get({
+            userId: 'me',
+            id,
+            format: 'metadata',
+            metadataHeaders: ['From', 'Subject', 'Date']
+          }, { retry: true });
 
-        const headers = msg.data.payload?.headers || [];
-        const from = headers.find(h => h.name === 'From')?.value || 'Unknown';
-        const subject = headers.find(h => h.name === 'Subject')?.value || 'No Subject';
-        const date = headers.find(h => h.name === 'Date')?.value || '';
+          const headers = msg.data.payload?.headers || [];
+          const header = (name: string) =>
+            headers.find(h => h.name?.toLowerCase() === name)?.value || '';
+          const from = header('from') || 'Unknown';
+          const subject = header('subject') || 'No Subject';
 
-        const emailMatch = from.match(/<(.+?)>/) || from.match(/([^\s]+@[^\s]+)/);
-        const senderEmail = emailMatch ? emailMatch[1] : from;
+          const emailMatch = from.match(/<(.+?)>/) || from.match(/([^\s]+@[^\s]+)/);
+          const senderEmail = (emailMatch ? emailMatch[1] : from).toLowerCase();
 
-        if (!senderMap.has(senderEmail)) {
-          senderMap.set(senderEmail, {
-            sender: senderEmail,
-            senderFull: from,
-            count: 0,
-            emails: [],
-            category: categorizeSender(senderEmail, subject)
-          });
+          if (!senderMap.has(senderEmail)) {
+            senderMap.set(senderEmail, {
+              sender: senderEmail,
+              senderFull: from,
+              count: 0,
+              emails: [],
+              category: categorizeSender(senderEmail, subject)
+            });
+          }
+
+          const senderData = senderMap.get(senderEmail);
+          senderData.count++;
+          senderData.emails.push({ id, subject, date: header('date') });
+        } catch (error: any) {
+          failed++;
+          console.error(`Error processing message ${id}:`, error.message);
         }
-
-        const senderData = senderMap.get(senderEmail);
-        senderData.count++;
-        senderData.emails.push({
-          id: message.id,
-          subject: subject,
-          date: date
-        });
-      } catch (error) {
-        console.error(`Error processing message ${message.id}:`, error);
-      }
-    });
-
-    await Promise.all(promises);
+      }));
+    }
 
     const senders = Array.from(senderMap.values())
       .sort((a, b) => b.count - a.count);
 
     res.json({
-      senders: senders,
-      count: senders.length
+      senders,
+      count: senders.length,
+      scanned: ids.length - failed,
+      failed
     });
   } catch (error: any) {
     console.error('Error fetching senders:', error);
@@ -201,52 +215,50 @@ router.post('/analyze-ai', requireAuth, async (req: Request, res: Response) => {
 });
 
 /**
- * POST /api/gmail/delete
- * Delete emails from specified senders
+ * POST /api/gmail/archive
+ * Remove all inbox messages from the given senders from the inbox.
+ * Nothing is deleted. Only previews unless "confirm": true is sent.
+ * Body: { senders: string[], confirm?: boolean }
  */
-router.post('/delete', requireAuth, async (req: Request, res: Response) => {
+router.post('/archive', requireAuth, async (req: Request, res: Response) => {
   try {
-    const { senders } = req.body;
+    const { senders, confirm } = req.body;
 
-    if (!senders || !Array.isArray(senders) || senders.length === 0) {
-      return res.status(400).json({ error: 'No senders provided' });
+    // Plain addresses only, so a value cannot add its own search operators
+    const isAddress = (s: unknown) =>
+      typeof s === 'string' && /^[^\s"(){}<>]+@[^\s"(){}<>]+$/.test(s);
+
+    if (!Array.isArray(senders) || senders.length === 0 || !senders.every(isAddress)) {
+      return res.status(400).json({ error: 'senders must be a list of email addresses' });
     }
 
     const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
-    let deletedCount = 0;
+    const results: { sender: string; count: number }[] = [];
 
-    for (const sender of senders) {
-      const searchQuery = `from:${sender}`;
-      const listResponse = await gmail.users.messages.list({
-        userId: 'me',
-        q: searchQuery,
-        maxResults: 500
-      });
+    for (const sender of senders as string[]) {
+      const ids = await listIds(gmail, `in:inbox from:"${sender}"`, Infinity);
 
-      const messages = listResponse.data.messages || [];
-
-      if (messages.length > 0) {
-        const messageIds = messages.map(m => m.id!);
-        
-        await gmail.users.messages.batchDelete({
-          userId: 'me',
-          requestBody: {
-            ids: messageIds
-          }
-        });
-
-        deletedCount += messageIds.length;
+      if (confirm === true) {
+        // batchModify accepts at most 1000 ids per call
+        for (let i = 0; i < ids.length; i += 1000) {
+          await gmail.users.messages.batchModify({
+            userId: 'me',
+            requestBody: { ids: ids.slice(i, i + 1000), removeLabelIds: ['INBOX'] }
+          });
+        }
       }
+
+      results.push({ sender, count: ids.length });
     }
 
     res.json({
-      success: true,
-      deletedCount: deletedCount,
-      message: `Deleted ${deletedCount} emails from ${senders.length} sender(s)`
+      archived: confirm === true,
+      total: results.reduce((n, r) => n + r.count, 0),
+      results
     });
   } catch (error: any) {
-    console.error('Error deleting messages:', error);
-    res.status(500).json({ error: 'Failed to delete messages', details: error.message });
+    console.error('Error archiving messages:', error);
+    res.status(500).json({ error: 'Failed to archive messages', details: error.message });
   }
 });
 
